@@ -2433,6 +2433,15 @@ func containsGREASE(values []uint16) bool {
 	return false
 }
 
+func containsSigAlgsGREASE(values []signatureAlgorithm) bool {
+	for _, v := range values {
+		if isGREASEValue(uint16(v)) {
+			return true
+		}
+	}
+	return false
+}
+
 func isAllZero(v []byte) bool {
 	for _, b := range v {
 		if b != 0 {

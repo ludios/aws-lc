@@ -355,6 +355,10 @@ func (hs *serverHandshakeState) readClientHello() error {
 		return fmt.Errorf("tls: client included signature_algorithms before TLS 1.2")
 	}
 
+	if config.Bugs.ExpectGREASE && ok && clientProtocol >= VersionTLS12 && !containsSigAlgsGREASE(hs.clientHello.signatureAlgorithms) {
+		return fmt.Errorf("tls: no GREASE signature_algorithms value found")
+	}
+
 	// Check the client cipher list is consistent with the version.
 	if ok && clientProtocol < VersionTLS12 {
 		for _, id := range hs.clientHello.cipherSuites {
