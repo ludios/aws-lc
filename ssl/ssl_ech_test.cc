@@ -6,6 +6,8 @@
 //
 
 #include <openssl/ssl.h>
+#include <algorithm>
+#include <set>
 #include <thread>
 #include "../crypto/test/test_util.h"
 #include "ssl_common_test.h"
@@ -902,6 +904,97 @@ TEST(SSLTest, PermuteExtensions) {
         }
       }
       EXPECT_TRUE(passed) << "Extensions were not permuted";
+    }
+  }
+}
+
+// Test that, when extension permutation is enabled, a client custom extension
+// lands anywhere among the built-in extensions, and that it otherwise follows
+// them.
+TEST(SSLTest, PermuteCustomExtensions) {
+  static const uint16_t kCustomExtension = 0xca34;
+  auto add_empty = [](SSL *ssl, unsigned extension_value,
+                      const uint8_t **out, size_t *out_len, int *out_alert,
+                      void *add_arg) -> int {
+    *out = nullptr;
+    *out_len = 0;
+    return 1;
+  };
+  // The position of the custom extension, which must be sent exactly once,
+  // among the extensions other than padding.
+  auto custom_position = [](std::vector<uint16_t> order) -> size_t {
+    order.erase(std::remove(order.begin(), order.end(), TLSEXT_TYPE_padding),
+                order.end());
+    EXPECT_EQ(1, std::count(order.begin(), order.end(), kCustomExtension));
+    return std::find(order.begin(), order.end(), kCustomExtension) -
+           order.begin();
+  };
+
+  for (bool permute : {false, true}) {
+    SCOPED_TRACE(permute);
+    bssl::UniquePtr<SSL_CTX> ctx(SSL_CTX_new(TLS_method()));
+    ASSERT_TRUE(ctx);
+    ASSERT_TRUE(SSL_CTX_add_client_custom_ext(ctx.get(), kCustomExtension,
+                                              add_empty, nullptr, nullptr,
+                                              nullptr, nullptr));
+    SSL_CTX_set_permute_extensions(ctx.get(), permute);
+
+    // Where the custom extension lands in 100 ClientHellos. A uniformly
+    // permuted one lands in at least half of the positions: with N >= 6
+    // positions (see PermuteExtensions), missing more than N/2 of them has a
+    // probability far below 2^-30.
+    std::set<size_t> positions;
+    size_t num_extensions = 0;
+    for (int i = 0; i < 100; i++) {
+      std::vector<uint16_t> order;
+      ASSERT_TRUE(GetExtensionOrder(ctx.get(), &order, nullptr, false));
+      positions.insert(custom_position(order));
+      num_extensions = order.size() -
+                       std::count(order.begin(), order.end(), TLSEXT_TYPE_padding);
+    }
+    if (permute) {
+      EXPECT_GE(2 * positions.size(), num_extensions)
+          << "The custom extension was not permuted over all positions";
+    } else {
+      EXPECT_EQ(positions, std::set<size_t>{num_extensions - 1});
+    }
+
+    // With ECH, ClientHelloOuter has the custom extension and ClientHelloInner
+    // does not.
+    bssl::UniquePtr<SSL_ECH_KEYS> keys = MakeTestECHKeys();
+    ASSERT_TRUE(keys);
+    for (bool decrypt_ech : {false, true}) {
+      SCOPED_TRACE(decrypt_ech);
+      std::vector<uint16_t> order;
+      ASSERT_TRUE(GetExtensionOrder(ctx.get(), &order, keys.get(), decrypt_ech));
+      EXPECT_EQ(decrypt_ech ? 0 : 1,
+                std::count(order.begin(), order.end(), kCustomExtension));
+    }
+
+    // A server may answer the custom extension wherever the client put it.
+    bssl::UniquePtr<SSL_CTX> server_ctx =
+        CreateContextWithTestCertificate(TLS_method());
+    ASSERT_TRUE(server_ctx);
+    ASSERT_TRUE(SSL_CTX_add_server_custom_ext(server_ctx.get(), kCustomExtension,
+                                              add_empty, nullptr, nullptr,
+                                              nullptr, nullptr));
+    for (int i = 0; i < 10; i++) {
+      int answered = 0;
+      bssl::UniquePtr<SSL_CTX> client_ctx(SSL_CTX_new(TLS_method()));
+      ASSERT_TRUE(client_ctx);
+      SSL_CTX_set_permute_extensions(client_ctx.get(), permute);
+      ASSERT_TRUE(SSL_CTX_add_client_custom_ext(
+          client_ctx.get(), kCustomExtension, add_empty, nullptr, nullptr,
+          [](SSL *ssl, unsigned extension_value, const uint8_t *contents,
+             size_t contents_len, int *out_alert, void *parse_arg) -> int {
+            ++*static_cast<int *>(parse_arg);
+            return 1;
+          },
+          &answered));
+      bssl::UniquePtr<SSL> client, server;
+      ASSERT_TRUE(ConnectClientAndServer(&client, &server, client_ctx.get(),
+                                         server_ctx.get()));
+      EXPECT_EQ(answered, 1);
     }
   }
 }

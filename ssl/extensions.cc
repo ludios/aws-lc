@@ -3260,23 +3260,47 @@ bool ssl_setup_extension_permutation(SSL_HANDSHAKE *hs) {
     return true;
   }
 
-  static_assert(kNumExtensions <= UINT8_MAX,
+  // The client's custom extensions are permuted along with the built-in ones,
+  // as indices from |kNumExtensions| on.
+  static_assert(kNumExtensions + MAX_NUM_CUSTOM_EXTENSIONS <= UINT8_MAX + 1,
                 "extensions_permutation type is too small");
-  uint32_t seeds[kNumExtensions - 1];
+  const size_t num = kNumExtensions + custom_ext_num_clienthello(hs);
+  assert(num <= kNumExtensions + MAX_NUM_CUSTOM_EXTENSIONS);
+  uint32_t seeds[kNumExtensions + MAX_NUM_CUSTOM_EXTENSIONS - 1];
   Array<uint8_t> permutation;
-  if (!RAND_bytes(reinterpret_cast<uint8_t *>(seeds), sizeof(seeds)) ||
-      !permutation.Init(kNumExtensions)) {
+  if (!RAND_bytes(reinterpret_cast<uint8_t *>(seeds),
+                  (num - 1) * sizeof(seeds[0])) ||
+      !permutation.Init(num)) {
     return false;
   }
-  for (size_t i = 0; i < kNumExtensions; i++) {
+  for (size_t i = 0; i < num; i++) {
     permutation[i] = i;
   }
-  for (size_t i = kNumExtensions - 1; i > 0; i--) {
+  for (size_t i = num - 1; i > 0; i--) {
     // Set element |i| to a randomly-selected element 0 <= j <= i.
     std::swap(permutation[i], permutation[seeds[i - 1] % (i + 1)]);
   }
   hs->extension_permutation = std::move(permutation);
   return true;
+}
+
+// ssl_num_extension_slots returns how many extensions the ClientHello writer
+// visits. Its slots are the entries of |kExtensions|, then the client's custom
+// extensions; it visits them in that order, or in |extension_permutation|'s.
+static size_t ssl_num_extension_slots(const SSL_HANDSHAKE *hs) {
+  return hs->extension_permutation.empty()
+             ? kNumExtensions + custom_ext_num_clienthello(hs)
+             : hs->extension_permutation.size();
+}
+
+// ssl_extension_slot returns the extension that the ClientHello writer visits
+// at |position|, below |ssl_num_extension_slots|: an index into |kExtensions|
+// if below |kNumExtensions|, otherwise |kNumExtensions| plus the index of a
+// client custom extension.
+static size_t ssl_extension_slot(const SSL_HANDSHAKE *hs, size_t position) {
+  return hs->extension_permutation.empty()
+             ? position
+             : hs->extension_permutation[position];
 }
 
 static const struct tls_extension *tls_extension_find(uint32_t *out_index,
@@ -3334,10 +3358,13 @@ static bool ssl_add_clienthello_tlsext_inner(SSL_HANDSHAKE *hs, CBB *out,
     }
   }
 
-  for (size_t unpermuted = 0; unpermuted < kNumExtensions; unpermuted++) {
-    size_t i = hs->extension_permutation.empty()
-                   ? unpermuted
-                   : hs->extension_permutation[unpermuted];
+  for (size_t position = 0; position < ssl_num_extension_slots(hs);
+       position++) {
+    const size_t i = ssl_extension_slot(hs, position);
+    if (i >= kNumExtensions) {
+      // ClientHelloInner carries no custom extensions.
+      continue;
+    }
     const size_t len_before = CBB_len(&extensions);
     const size_t len_compressed_before = CBB_len(compressed.get());
     if (!kExtensions[i].add_clienthello(hs, &extensions, compressed.get(),
@@ -3444,29 +3471,32 @@ bool ssl_add_clienthello_tlsext(SSL_HANDSHAKE *hs, CBB *out, CBB *out_encoded,
   }
 
   bool last_was_empty = false;
-  for (size_t unpermuted = 0; unpermuted < kNumExtensions; unpermuted++) {
-    size_t i = hs->extension_permutation.empty()
-                   ? unpermuted
-                   : hs->extension_permutation[unpermuted];
+  for (size_t position = 0; position < ssl_num_extension_slots(hs);
+       position++) {
+    const size_t i = ssl_extension_slot(hs, position);
     const size_t len_before = CBB_len(&extensions);
-    if (!kExtensions[i].add_clienthello(hs, &extensions, &extensions, type)) {
-      OPENSSL_PUT_ERROR(SSL, SSL_R_ERROR_ADDING_EXTENSION);
-      ERR_add_error_dataf("extension %u", (unsigned)kExtensions[i].value);
-      return false;
+    if (i >= kNumExtensions) {
+      if (!custom_ext_add_clienthello_at(hs, &extensions, i - kNumExtensions)) {
+        OPENSSL_PUT_ERROR(SSL, ERR_R_INTERNAL_ERROR);
+        return false;
+      }
+    } else {
+      if (!kExtensions[i].add_clienthello(hs, &extensions, &extensions, type)) {
+        OPENSSL_PUT_ERROR(SSL, SSL_R_ERROR_ADDING_EXTENSION);
+        ERR_add_error_dataf("extension %u", (unsigned)kExtensions[i].value);
+        return false;
+      }
     }
 
     const size_t bytes_written = CBB_len(&extensions) - len_before;
     if (bytes_written != 0) {
-      hs->extensions.sent |= (1u << i);
+      if (i < kNumExtensions) {
+        hs->extensions.sent |= (1u << i);
+      }
       // If the difference in lengths is only four bytes then the extension had
       // an empty body.
       last_was_empty = (bytes_written == 4);
     }
-  }
-
-  if (!custom_ext_add_clienthello(hs, &extensions, &last_was_empty)) {
-    OPENSSL_PUT_ERROR(SSL, ERR_R_INTERNAL_ERROR);
-    return 0;
   }
 
   if (ssl->ctx->grease_enabled) {

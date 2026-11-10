@@ -1098,8 +1098,22 @@ BSSL_NAMESPACE_BEGIN
 
 void SSL_CUSTOM_EXTENSION_free(SSL_CUSTOM_EXTENSION *custom_extension);
 
-int custom_ext_add_clienthello(SSL_HANDSHAKE *hs, CBB *extensions,
-                               bool *last_was_empty);
+// MAX_NUM_CUSTOM_EXTENSIONS is the maximum number of client custom extensions,
+// and separately of server custom extensions, that can be set on an |SSL_CTX|.
+// It's determined by the size of the bitset used to track when an extension
+// has been sent.
+#define MAX_NUM_CUSTOM_EXTENSIONS \
+  (sizeof(((SSL_HANDSHAKE *)NULL)->custom_extensions.sent) * 8)
+
+// custom_ext_num_clienthello returns how many custom extensions the client's
+// |SSL_CTX| has, each of which may go into its ClientHello.
+size_t custom_ext_num_clienthello(const SSL_HANDSHAKE *hs);
+// custom_ext_add_clienthello_at adds the client's |index|th custom extension to
+// |extensions| if its callback provides it. It returns one on success, also
+// when nothing was added, and zero on error, including when |index| is not
+// below |custom_ext_num_clienthello|.
+int custom_ext_add_clienthello_at(SSL_HANDSHAKE *hs, CBB *extensions,
+                                  size_t index);
 int custom_ext_parse_serverhello(SSL_HANDSHAKE *hs, int *out_alert,
                                  uint16_t value, const CBS *extension);
 int custom_ext_parse_clienthello(SSL_HANDSHAKE *hs, int *out_alert,
@@ -2019,9 +2033,13 @@ struct SSL_HANDSHAKE {
   // delegated credentials.
   Array<uint16_t> peer_delegated_credential_sigalgs;
 
-  // extension_permutation is the permutation to apply to ClientHello
-  // extensions. It maps indices into the |kExtensions| table into other
-  // indices.
+  // extension_permutation, empty unless extension permutation is enabled, is
+  // the order in which the ClientHello writer visits the extensions, each of
+  // which may write nothing: index |i| below |kNumExtensions| is |kExtensions[i]|,
+  // and index |kNumExtensions + i| is the client's |i|th custom extension, so
+  // that custom extensions are permuted along with the built-in ones. It covers
+  // the client custom extensions that the |SSL_CTX| had when the handshake
+  // started; a custom extension added to the |SSL_CTX| later is not sent.
   Array<uint8_t> extension_permutation;
 
   // cert_compression_alg_id, for a server, contains the negotiated certificate
